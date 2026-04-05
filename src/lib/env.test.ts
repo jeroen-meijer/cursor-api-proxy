@@ -25,6 +25,45 @@ describe("loadEnvConfig", () => {
     expect(loaded.maxMode).toBe(false);
     expect(loaded.promptViaStdin).toBe(false);
     expect(loaded.useAcp).toBe(false);
+    expect(loaded.sessionReuse).toBe(false);
+    expect(loaded.sessionStorePath).toBeUndefined();
+    expect(loaded.sessionReuseTrace).toBe(false);
+  });
+
+  it("enables session reuse and default store path when configured", () => {
+    const loaded = loadEnvConfig({
+      env: {
+        CURSOR_BRIDGE_SESSION_REUSE: "true",
+        HOME: "/home/tester",
+      },
+      cwd: "/workspace",
+    });
+    expect(loaded.sessionReuse).toBe(true);
+    expect(loaded.sessionStorePath).toBe(
+      path.join("/home/tester", ".cursor-api-proxy", "sessions.json"),
+    );
+  });
+
+  it("enables session reuse trace when configured", () => {
+    expect(
+      loadEnvConfig({
+        env: { CURSOR_BRIDGE_SESSION_REUSE_TRACE: "1" },
+        cwd: "/workspace",
+      }).sessionReuseTrace,
+    ).toBe(true);
+  });
+
+  it("respects explicit session store path", () => {
+    const loaded = loadEnvConfig({
+      env: {
+        CURSOR_BRIDGE_SESSION_STORE: "./my-sessions.json",
+        HOME: "/home/tester",
+      },
+      cwd: "/workspace",
+    });
+    expect(loaded.sessionStorePath).toBe(
+      path.resolve("/workspace", "./my-sessions.json"),
+    );
   });
 
   it("applies env aliases with expected precedence", () => {

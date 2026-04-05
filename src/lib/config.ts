@@ -48,6 +48,15 @@ export type BridgeConfig = {
   multiPort: boolean;
   /** Windows CreateProcess command-line budget for prompt truncation (ignored on non-Windows). */
   winCmdlineMax: number;
+  /** Reuse Cursor CLI sessions (create-chat + --resume) when client sends a session key. */
+  sessionReuse: boolean;
+  /** Persisted session store path when sessionReuse is enabled (optional). */
+  sessionStorePath?: string;
+  /**
+   * When true, log one JSON line per request (prepare + persist) for session reuse diagnostics.
+   * Set `CURSOR_BRIDGE_SESSION_REUSE_TRACE=1`. Independent of `verbose`.
+   */
+  sessionReuseTrace: boolean;
 };
 
 export function loadBridgeConfig(opts: EnvOptions = {}): BridgeConfig {
@@ -101,5 +110,8 @@ export function loadBridgeConfig(opts: EnvOptions = {}): BridgeConfig {
     configDirs: env.configDirs ?? [],
     multiPort: env.multiPort,
     winCmdlineMax: env.winCmdlineMax,
+    sessionReuse: env.sessionReuse,
+    sessionStorePath: env.sessionStorePath,
+    sessionReuseTrace: env.sessionReuseTrace,
   };
 }

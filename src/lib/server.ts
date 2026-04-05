@@ -6,6 +6,7 @@ import type { BridgeConfig } from "./config.js";
 import { createRequestListener } from "./request-listener.js";
 import { initAccountPool } from "./account-pool.js";
 import { killAllChildProcesses } from "./process.js";
+import { initSessionReuseStore } from "./session-reuse.js";
 
 function acpLauncherLabel(acpArgs: string[]): string {
   const first = acpArgs[0];
@@ -45,6 +46,10 @@ export function startBridgeServer(
     } else {
       initAccountPool(config.configDirs);
     }
+  }
+
+  if (config.sessionReuse) {
+    initSessionReuseStore(config.sessionStorePath);
   }
 
   servers.push(startSingleServer(opts));

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as http from "node:http";
+import * as path from "node:path";
 
 import type { AnthropicMessagesRequest } from "../anthropic.js";
 import { buildPromptFromAnthropicMessages } from "../anthropic.js";
@@ -30,6 +31,11 @@ import {
   reportRequestError,
   getAccountStats,
 } from "../account-pool.js";
+import {
+  logSessionReuseMappingNotPersisted,
+  logSessionReuseTraceJson,
+  prepareSessionReuse,
+} from "../session-reuse.js";
 import {
   fitPromptToWinCmdline,
   warnPromptTruncated,
@@ -132,13 +138,53 @@ export async function handleAnthropicMessages(
     return;
   }
 
+  const runAbort = new AbortController();
+  req.once("close", () => runAbort.abort());
+
+  let onReuseSuccess: (assistantContent: string) => void = () => {};
+  let agentPrompt = prompt;
+  let reuseResumeId: string | undefined;
+  let pickedConfigDir: string | undefined;
+
+  try {
+    const prepared = await prepareSessionReuse({
+      config,
+      req,
+      body,
+      fullFlattenedPrompt: prompt,
+      workspaceDir,
+      signal: runAbort.signal,
+    });
+    agentPrompt = prepared.agentPrompt;
+    reuseResumeId = prepared.resumeChatId;
+    pickedConfigDir = prepared.configDir ?? getNextAccountConfigDir();
+    onReuseSuccess = prepared.onAgentSuccess;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    json(res, 500, {
+      error: {
+        type: "api_error",
+        message: msg,
+        code: "session_reuse_error",
+      },
+    });
+    return;
+  }
+
   const fixedArgs = buildAgentFixedArgs(
     config,
     workspaceDir,
     cursorModel,
     !!body.stream,
+    reuseResumeId ? { resumeChatId: reuseResumeId } : undefined,
   );
-  const fit = fitPromptToWinCmdline(config.agentBin, fixedArgs, prompt, {
+  logSessionReuseTraceJson(config, {
+    stage: "agent_spawn",
+    workspace: path.basename(workspaceDir),
+    resumeChatId: reuseResumeId,
+    hasResumeCliFlag: Boolean(reuseResumeId),
+  });
+  const fit = fitPromptToWinCmdline(config.agentBin, fixedArgs, agentPrompt, {
     maxCmdline: config.winCmdlineMax,
     platform: process.platform,
     cwd: workspaceDir,
@@ -165,7 +211,7 @@ export async function handleAnthropicMessages(
     : undefined;
 
   const promptForAgent =
-    config.promptViaStdin || config.useAcp ? prompt : undefined;
+    config.promptViaStdin || config.useAcp ? agentPrompt : undefined;
 
   if (body.stream) {
     writeSseHeaders(res, truncatedHeaders);
@@ -193,13 +239,10 @@ export async function handleAnthropicMessages(
       content_block: { type: "text", text: "" },
     });
 
-    const configDir = getNextAccountConfigDir();
+    const configDir = pickedConfigDir;
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
     const streamStart = Date.now();
-
-    const abortController = new AbortController();
-    req.once("close", () => abortController.abort());
 
     if (config.useAcp && typeof promptForAgent === "string") {
       let accumulated = "";
@@ -218,7 +261,7 @@ export async function handleAnthropicMessages(
         tempDir,
         promptForAgent,
         configDir,
-        abortController.signal,
+        runAbort.signal,
       )
         .then(({ code, stderr: stderrOut }) => {
           const latencyMs = Date.now() - streamStart;
@@ -228,8 +271,13 @@ export async function handleAnthropicMessages(
             reportRateLimit(configDir, 60000);
           }
 
-          if (!abortController.signal.aborted) {
+          if (!runAbort.signal.aborted) {
             if (code !== 0) {
+              logSessionReuseMappingNotPersisted(
+                config.verbose,
+                reuseResumeId,
+                `agent exited with code ${code}`,
+              );
               reportRequestError(configDir, latencyMs);
               const publicMsg = logAgentError(
                 config.sessionsLogPath,
@@ -245,6 +293,7 @@ export async function handleAnthropicMessages(
               });
             } else {
               reportRequestSuccess(configDir, latencyMs);
+              onReuseSuccess(accumulated);
               logTrafficResponse(
                 config.verbose,
                 model ?? cursorModel,
@@ -259,20 +308,31 @@ export async function handleAnthropicMessages(
               });
               writeEvent({ type: "message_stop" });
             }
+          } else {
+            logSessionReuseMappingNotPersisted(
+              config.verbose,
+              reuseResumeId,
+              "client disconnected before agent finished",
+            );
           }
           logAccountStats(config.verbose, getAccountStats());
           res.end();
         })
         .catch((err) => {
           reportRequestEnd(configDir);
-          if (!abortController.signal.aborted) {
+          if (!runAbort.signal.aborted) {
+            logSessionReuseMappingNotPersisted(
+              config.verbose,
+              reuseResumeId,
+              `agent stream threw: ${err instanceof Error ? err.message : String(err)}`,
+            );
             reportRequestError(configDir, Date.now() - streamStart);
           }
           console.error(
             `[${new Date().toISOString()}] Agent stream error:`,
             err,
           );
-          if (!abortController.signal.aborted) {
+          if (!runAbort.signal.aborted) {
             writeEvent({
               type: "error",
               error: {
@@ -321,7 +381,7 @@ export async function handleAnthropicMessages(
       tempDir,
       promptForAgent,
       configDir,
-      abortController.signal,
+      runAbort.signal,
     )
       .then(({ code, stderr: stderrOut }) => {
         const latencyMs = Date.now() - streamStart;
@@ -331,9 +391,19 @@ export async function handleAnthropicMessages(
           reportRateLimit(configDir, 60000);
         }
 
-        if (abortController.signal.aborted) {
+        if (runAbort.signal.aborted) {
           /* client disconnected — do not count as success or failure */
+          logSessionReuseMappingNotPersisted(
+            config.verbose,
+            reuseResumeId,
+            "client disconnected before agent finished",
+          );
         } else if (code !== 0) {
+          logSessionReuseMappingNotPersisted(
+            config.verbose,
+            reuseResumeId,
+            `agent exited with code ${code}`,
+          );
           reportRequestError(configDir, latencyMs);
           logAgentError(
             config.sessionsLogPath,
@@ -345,13 +415,19 @@ export async function handleAnthropicMessages(
           );
         } else {
           reportRequestSuccess(configDir, latencyMs);
+          onReuseSuccess(accumulated);
         }
         logAccountStats(config.verbose, getAccountStats());
         res.end();
       })
       .catch((err) => {
         reportRequestEnd(configDir);
-        if (!abortController.signal.aborted) {
+        if (!runAbort.signal.aborted) {
+          logSessionReuseMappingNotPersisted(
+            config.verbose,
+            reuseResumeId,
+            `agent stream threw: ${err instanceof Error ? err.message : String(err)}`,
+          );
           reportRequestError(configDir, Date.now() - streamStart);
         }
         console.error(
@@ -363,13 +439,10 @@ export async function handleAnthropicMessages(
     return;
   }
 
-  const configDir = getNextAccountConfigDir();
+  const configDir = pickedConfigDir;
   logAccountAssigned(configDir);
   reportRequestStart(configDir);
   const syncStart = Date.now();
-
-  const abortController = new AbortController();
-  req.once("close", () => abortController.abort());
 
   const out = await runAgentSync(
     config,
@@ -378,7 +451,7 @@ export async function handleAnthropicMessages(
     tempDir,
     promptForAgent,
     configDir,
-    abortController.signal,
+    runAbort.signal,
   );
   const syncLatency = Date.now() - syncStart;
   reportRequestEnd(configDir);
@@ -388,6 +461,11 @@ export async function handleAnthropicMessages(
   }
 
   if (out.code !== 0) {
+    logSessionReuseMappingNotPersisted(
+      config.verbose,
+      reuseResumeId,
+      `agent exited with code ${out.code}`,
+    );
     reportRequestError(configDir, syncLatency);
     logAccountStats(config.verbose, getAccountStats());
     const errMsg = logAgentError(
@@ -404,8 +482,9 @@ export async function handleAnthropicMessages(
     return;
   }
 
-  reportRequestSuccess(configDir, syncLatency);
   const content = out.stdout.trim();
+  reportRequestSuccess(configDir, syncLatency);
+  onReuseSuccess(content);
   logTrafficResponse(config.verbose, model ?? cursorModel, content, false);
   logAccountStats(config.verbose, getAccountStats());
   const inTok = Math.max(1, Math.round(prompt.length / 4));

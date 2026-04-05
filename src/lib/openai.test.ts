@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   normalizeModelId,
   buildPromptFromMessages,
+  flattenedPromptAfterAssistantTurn,
   toolsToSystemText,
   type OpenAiChatCompletionRequest,
 } from "./openai.js";
@@ -134,6 +135,41 @@ describe("buildPromptFromMessages", () => {
     ];
     const prompt = buildPromptFromMessages(messages);
     expect(prompt).toBe("User: Hello\n\nAssistant:");
+  });
+});
+
+describe("flattenedPromptAfterAssistantTurn", () => {
+  it("extends the prefix through the assistant line so the next delta is only the new user turn", () => {
+    const request = buildPromptFromMessages([
+      { role: "user", content: "u1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u2" },
+    ]);
+    expect(request.endsWith("\n\nAssistant:")).toBe(true);
+    const after = flattenedPromptAfterAssistantTurn(request, "a2");
+    expect(after).toBe(
+      "User: u1\n\nAssistant: a1\n\nUser: u2\n\nAssistant: a2\n\n",
+    );
+    const nextRequest = buildPromptFromMessages([
+      { role: "user", content: "u1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u2" },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: "u3" },
+    ]);
+    expect(nextRequest.startsWith(after!)).toBe(true);
+    expect(nextRequest.slice(after!.length)).toBe("User: u3\n\nAssistant:");
+  });
+
+  it("returns undefined for empty assistant output", () => {
+    const request = buildPromptFromMessages([{ role: "user", content: "hi" }]);
+    expect(flattenedPromptAfterAssistantTurn(request, "")).toBeUndefined();
+  });
+
+  it("returns undefined when the request does not end with the completion suffix", () => {
+    expect(
+      flattenedPromptAfterAssistantTurn("User: hi", "reply"),
+    ).toBeUndefined();
   });
 });
 

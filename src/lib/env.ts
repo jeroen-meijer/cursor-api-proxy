@@ -44,6 +44,12 @@ export type LoadedEnv = {
    * On win32 the proxy truncates the prompt tail to stay under this budget.
    */
   winCmdlineMax: number;
+  /** When true, reuse Cursor CLI chats via create-chat + --resume when a client session key is present. */
+  sessionReuse: boolean;
+  /** Optional JSON file to persist chatId mappings across proxy restarts (default under ~/.cursor-api-proxy/). */
+  sessionStorePath?: string;
+  /** When true, log `[session-reuse-trace]` JSON lines per request (see BridgeConfig). */
+  sessionReuseTrace: boolean;
 };
 
 export type AgentCommand = {
@@ -232,6 +238,17 @@ export function loadEnvConfig(opts: EnvOptions = {}): LoadedEnv {
     Math.max(4096, Number.isFinite(winCmdlineRaw) ? winCmdlineRaw : 30_000),
   );
 
+  const sessionStorePath = (() => {
+    const explicit = resolveAbsolutePath(
+      envString(env, ["CURSOR_BRIDGE_SESSION_STORE"]),
+      cwd,
+    );
+    if (explicit) return explicit;
+    if (!envBool(env, ["CURSOR_BRIDGE_SESSION_REUSE"], false)) return undefined;
+    if (home) return path.join(home, ".cursor-api-proxy", "sessions.json");
+    return path.join(cwd, ".cursor-api-proxy", "sessions.json");
+  })();
+
   return {
     agentBin:
       envString(env, [
@@ -276,6 +293,9 @@ export function loadEnvConfig(opts: EnvOptions = {}): LoadedEnv {
     configDirs,
     multiPort: envBool(env, ["CURSOR_BRIDGE_MULTI_PORT"], false),
     winCmdlineMax,
+    sessionReuse: envBool(env, ["CURSOR_BRIDGE_SESSION_REUSE"], false),
+    sessionStorePath,
+    sessionReuseTrace: envBool(env, ["CURSOR_BRIDGE_SESSION_REUSE_TRACE"], false),
   };
 }
 

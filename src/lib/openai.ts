@@ -6,6 +6,8 @@ export type OpenAiChatCompletionRequest = {
   tool_choice?: any;
   functions?: any[];
   function_call?: any;
+  /** OpenClaw / clients set this as a stable per-thread id for session reuse with the proxy. */
+  user?: string;
 };
 
 export function normalizeModelId(raw: string | undefined): string | undefined {
@@ -86,6 +88,9 @@ export function toolsToSystemText(
   return lines.join("\n");
 }
 
+/** Suffix appended by {@link buildPromptFromMessages} (empty completion slot). */
+export const FLATTENED_CHAT_PROMPT_SUFFIX = "\n\nAssistant:";
+
 export function buildPromptFromMessages(messages: any[]): string {
   const systemParts: string[] = [];
   const convo: string[] = [];
@@ -117,5 +122,26 @@ export function buildPromptFromMessages(messages: any[]): string {
     ? `System:\n${systemParts.join("\n\n")}\n\n`
     : "";
   const transcript = convo.join("\n\n");
-  return system + transcript + "\n\nAssistant:";
+  return system + transcript + FLATTENED_CHAT_PROMPT_SUFFIX;
+}
+
+/**
+ * After a successful agent turn, the flattened request ends with
+ * {@link FLATTENED_CHAT_PROMPT_SUFFIX}. The next client request repeats the same prefix
+ * then inserts `Assistant: <reply>\\n\\n` before the new user turn. Session reuse must
+ * persist through that assistant line so the delta is only the new user message (the
+ * Cursor chat already contains the assistant reply).
+ *
+ * @returns Updated prefix to store, or `undefined` if the shape is unexpected or
+ *   `assistantContent` is empty (caller should fall back to storing the request string).
+ */
+export function flattenedPromptAfterAssistantTurn(
+  requestFlattened: string,
+  assistantContent: string,
+): string | undefined {
+  if (!assistantContent) return undefined;
+  if (!requestFlattened.endsWith(FLATTENED_CHAT_PROMPT_SUFFIX)) return undefined;
+  const base = requestFlattened.slice(0, -FLATTENED_CHAT_PROMPT_SUFFIX.length);
+  // Match `Assistant: ${text}` spacing from {@link buildPromptFromMessages}.
+  return `${base}\n\nAssistant: ${assistantContent}\n\n`;
 }

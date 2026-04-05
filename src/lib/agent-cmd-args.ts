@@ -8,6 +8,7 @@ export function buildAgentFixedArgs(
   workspaceDir: string,
   model: string,
   stream: boolean,
+  opts?: { resumeChatId?: string },
 ): string[] {
   const args = ["--print"];
   if (config.approveMcps) args.push("--approve-mcps");
@@ -16,6 +17,9 @@ export function buildAgentFixedArgs(
   args.push("--mode", "ask");
   args.push("--workspace", workspaceDir);
   args.push("--model", model);
+  if (opts?.resumeChatId) {
+    args.push("--resume", opts.resumeChatId);
+  }
   if (stream) {
     args.push("--stream-partial-output", "--output-format", "stream-json");
   } else {
@@ -33,6 +37,7 @@ export function buildAgentCmdArgs(
   model: string,
   prompt: string,
   stream: boolean,
+  opts?: { resumeChatId?: string },
 ): string[] {
-  return [...buildAgentFixedArgs(config, workspaceDir, model, stream), prompt];
+  return [...buildAgentFixedArgs(config, workspaceDir, model, stream, opts), prompt];
 }

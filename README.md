@@ -98,6 +98,30 @@ When you point an agent runtime (OpenClaw, LangChain, a custom harness, etc.) at
 - **Server-side workspace (optional):** The Cursor CLI may run with a workspace directory (`CURSOR_BRIDGE_WORKSPACE`, per-request `X-Cursor-Workspace`). By default, `CURSOR_BRIDGE_CHAT_ONLY_WORKSPACE=true` runs the CLI in an **empty temp directory** so it does not read or write your real project; the proxy also overrides `HOME`, `USERPROFILE`, and `CURSOR_CONFIG_DIR` so the agent does not load global or project rules from elsewhere. Set it to `false` if you intentionally want the CLI to see a path on the machine where the proxy runs (still not the same as IDE indexing—see env table below).
 - **Recommended patterns for agents:** Use **client-side tools** (e.g. `read_file`, `run_terminal_cmd`) and pass results as tool messages; add **RAG** or retrieval and inject snippets into `user` content; or paste relevant files into the prompt. There is no built-in “sync entire workspace through the proxy” today; if that changes, it will be documented here.
 
+## Session reuse (optional)
+
+When `CURSOR_BRIDGE_SESSION_REUSE=true`, the proxy can **reuse a single Cursor CLI chat** per logical client thread instead of flattening the entire transcript on every request:
+
+1. The client sends a **stable session key** (see below).
+2. The first request runs `agent create-chat`, stores the returned chat id, and invokes the agent with `--resume <id>` and the full flattened prompt.
+3. Later requests with the same key: if the new flattened prompt **starts with** the previous one, only the **suffix** is sent to the CLI (delta). If the client **rewrites** history (compaction, pruning), the prefix check fails → a **new** `create-chat` is run and the mapping is replaced.
+
+**Client session key** (first match wins):
+
+- HTTP headers: `X-Openclaw-Session-Key` or `X-Cursor-Agent-Session`
+- OpenAI chat completions JSON: `user` (string)
+- Anthropic messages JSON: `metadata.user_id`
+
+**Account pool:** With multiple `CURSOR_CONFIG_DIRS`, the proxy picks a **deterministic** config directory per `(workspace, session key)` so the same Cursor account always serves that thread.
+
+**Persistence:** Set `CURSOR_BRIDGE_SESSION_STORE` to a JSON file path, or rely on the default `~/.cursor-api-proxy/sessions.json` when reuse is enabled, so chat ids survive proxy restarts.
+
+**Not supported with ACP:** When `CURSOR_BRIDGE_USE_ACP=true`, session reuse is disabled (full prompt each time).
+
+**Limitations:** Tool-heavy transcripts can change flattening in ways that look like a rewrite and trigger a new chat. Concurrent requests for the same key are serialized.
+
+OpenClaw (embedded agent) sets the OpenAI `user` field from the Pi **session id** on each provider request so the proxy can correlate turns automatically.
+
 ## Use as SDK in another project
 
 Install the package and ensure the **Cursor agent CLI is installed and set up** (see Prerequisites). When you use the SDK with the default URL, **the proxy starts in the background automatically** if it is not already running. You can still start it yourself with `npx cursor-api-proxy` or set `CURSOR_PROXY_URL` to point at an existing proxy (then the SDK will not start another).
@@ -183,6 +207,9 @@ Environment handling is centralized in one module. Aliases, defaults, path resol
 | `CURSOR_BRIDGE_TLS_CERT` | — | Path to TLS certificate file (e.g. Tailscale cert). Use with `CURSOR_BRIDGE_TLS_KEY` for HTTPS. |
 | `CURSOR_BRIDGE_TLS_KEY` | — | Path to TLS private key file. Use with `CURSOR_BRIDGE_TLS_CERT` for HTTPS. |
 | `CURSOR_BRIDGE_SESSIONS_LOG` | `~/.cursor-api-proxy/sessions.log` | Path to log file; each request is appended as a line (timestamp, method, path, IP, status). |
+| `CURSOR_BRIDGE_SESSION_REUSE` | `false` | Enable Cursor CLI chat reuse (`create-chat` + `--resume` + delta prompts). Requires a client session key; see [Session reuse](#session-reuse-optional). |
+| `CURSOR_BRIDGE_SESSION_STORE` | — | JSON file for persisted chat-id mappings. When reuse is enabled and unset, defaults to `~/.cursor-api-proxy/sessions.json`. |
+| `CURSOR_BRIDGE_SESSION_REUSE_TRACE` | `false` | When `true`, log JSON lines per request (`[session-reuse-trace]`) with `clientKey`, `cursorChatId`, `promptMode` (`delta` vs `full` vs `new_cursor_chat`), and `hasResumeCliFlag` so you can verify stable keys and the same Cursor chat across messages. Independent of `CURSOR_BRIDGE_VERBOSE`. |
 | `CURSOR_BRIDGE_CHAT_ONLY_WORKSPACE` | `true` | When `true` (default), the CLI runs in an empty temp dir so it **cannot read or write your project**; pure chat only. The proxy also overrides `HOME`, `USERPROFILE`, and `CURSOR_CONFIG_DIR` so the agent cannot load rules from `~/.cursor` or project rules from elsewhere. Set to `false` to pass the real workspace (e.g. for `X-Cursor-Workspace`). |
 | `CURSOR_BRIDGE_VERBOSE` | `false` | When `true`, print full request messages and response content to stdout for every completion (both stream and sync). |
 | `CURSOR_BRIDGE_MAX_MODE` | `false` | When `true`, enable Cursor **Max Mode** for all requests (larger context window, higher tool-call limits). The proxy writes `maxMode: true` to `cli-config.json` before each run. Works when using `CURSOR_AGENT_NODE`/`CURSOR_AGENT_SCRIPT`, the versioned layout (`versions/YYYY.MM.DD-commit/`), or node.exe + index.js next to agent.cmd. |

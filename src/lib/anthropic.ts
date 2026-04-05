@@ -16,6 +16,7 @@ export type AnthropicMessagesRequest = {
   messages: AnthropicMessageParam[];
   system?: string | Array<{ type?: string; text?: string }>;
   stream?: boolean;
+  metadata?: { user_id?: string };
 };
 
 function systemToText(system: AnthropicMessagesRequest["system"]): string {

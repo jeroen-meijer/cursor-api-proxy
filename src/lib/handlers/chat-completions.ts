@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as http from "node:http";
+import * as path from "node:path";
 
 import type { BridgeConfig } from "../config.js";
 import { buildAgentFixedArgs } from "../agent-cmd-args.js";
@@ -33,6 +34,11 @@ import {
   reportRequestError,
   getAccountStats,
 } from "../account-pool.js";
+import {
+  logSessionReuseMappingNotPersisted,
+  logSessionReuseTraceJson,
+  prepareSessionReuse,
+} from "../session-reuse.js";
 import {
   fitPromptToWinCmdline,
   warnPromptTruncated,
@@ -107,13 +113,53 @@ export async function handleChatCompletions(
     return;
   }
 
+  const runAbort = new AbortController();
+  req.once("close", () => runAbort.abort());
+
+  let onReuseSuccess: (assistantContent: string) => void = () => {};
+  let agentPrompt = prompt;
+  let reuseResumeId: string | undefined;
+  let pickedConfigDir: string | undefined;
+
+  try {
+    const prepared = await prepareSessionReuse({
+      config,
+      req,
+      body,
+      fullFlattenedPrompt: prompt,
+      workspaceDir,
+      signal: runAbort.signal,
+    });
+    agentPrompt = prepared.agentPrompt;
+    reuseResumeId = prepared.resumeChatId;
+    pickedConfigDir = prepared.configDir ?? getNextAccountConfigDir();
+    onReuseSuccess = prepared.onAgentSuccess;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    json(res, 500, {
+      error: {
+        message: msg,
+        code: "session_reuse_error",
+        type: "api_error",
+      },
+    });
+    return;
+  }
+
   const fixedArgs = buildAgentFixedArgs(
     config,
     workspaceDir,
     cursorModel,
     !!body.stream,
+    reuseResumeId ? { resumeChatId: reuseResumeId } : undefined,
   );
-  const fit = fitPromptToWinCmdline(config.agentBin, fixedArgs, prompt, {
+  logSessionReuseTraceJson(config, {
+    stage: "agent_spawn",
+    workspace: path.basename(workspaceDir),
+    resumeChatId: reuseResumeId,
+    hasResumeCliFlag: Boolean(reuseResumeId),
+  });
+  const fit = fitPromptToWinCmdline(config.agentBin, fixedArgs, agentPrompt, {
     maxCmdline: config.winCmdlineMax,
     platform: process.platform,
     cwd: workspaceDir,
@@ -137,20 +183,17 @@ export async function handleChatCompletions(
   const created = Math.floor(Date.now() / 1000);
 
   const promptForAgent =
-    config.promptViaStdin || config.useAcp ? prompt : undefined;
+    config.promptViaStdin || config.useAcp ? agentPrompt : undefined;
 
   const truncatedHeaders = fit.truncated
     ? { "X-Cursor-Proxy-Prompt-Truncated": "true" }
     : undefined;
 
   if (body.stream) {
-    const configDir = getNextAccountConfigDir();
+    const configDir = pickedConfigDir;
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
     const streamStart = Date.now();
-
-    const abortController = new AbortController();
-    req.once("close", () => abortController.abort());
 
     writeSseHeaders(res, truncatedHeaders);
     res.on("error", () => {
@@ -180,7 +223,7 @@ export async function handleChatCompletions(
         tempDir,
         promptForAgent,
         configDir,
-        abortController.signal,
+        runAbort.signal,
       )
         .then(({ code, stderr: stderrOut }) => {
           const latencyMs = Date.now() - streamStart;
@@ -190,9 +233,19 @@ export async function handleChatCompletions(
             reportRateLimit(configDir, 60000);
           }
 
-          if (abortController.signal.aborted) {
+          if (runAbort.signal.aborted) {
             /* client disconnected — do not count as success or failure */
+            logSessionReuseMappingNotPersisted(
+              config.verbose,
+              reuseResumeId,
+              "client disconnected before agent finished",
+            );
           } else if (code !== 0) {
+            logSessionReuseMappingNotPersisted(
+              config.verbose,
+              reuseResumeId,
+              `agent exited with code ${code}`,
+            );
             reportRequestError(configDir, latencyMs);
             const publicMsg = logAgentError(
               config.sessionsLogPath,
@@ -213,6 +266,7 @@ export async function handleChatCompletions(
             return;
           } else {
             reportRequestSuccess(configDir, latencyMs);
+            onReuseSuccess(accumulated);
           }
           logAccountStats(config.verbose, getAccountStats());
           logTrafficResponse(
@@ -245,7 +299,12 @@ export async function handleChatCompletions(
         })
         .catch((err) => {
           reportRequestEnd(configDir);
-          if (!abortController.signal.aborted) {
+          if (!runAbort.signal.aborted) {
+            logSessionReuseMappingNotPersisted(
+              config.verbose,
+              reuseResumeId,
+              `agent stream threw: ${err instanceof Error ? err.message : String(err)}`,
+            );
             reportRequestError(configDir, Date.now() - streamStart);
             res.write(
               `data: ${JSON.stringify({
@@ -321,7 +380,7 @@ export async function handleChatCompletions(
       tempDir,
       promptForAgent,
       configDir,
-      abortController.signal,
+      runAbort.signal,
     )
       .then(({ code, stderr: stderrOut }) => {
         const latencyMs = Date.now() - streamStart;
@@ -331,9 +390,19 @@ export async function handleChatCompletions(
           reportRateLimit(configDir, 60000);
         }
 
-        if (abortController.signal.aborted) {
+        if (runAbort.signal.aborted) {
           /* client disconnected — do not count as success or failure */
+          logSessionReuseMappingNotPersisted(
+            config.verbose,
+            reuseResumeId,
+            "client disconnected before agent finished",
+          );
         } else if (code !== 0) {
+          logSessionReuseMappingNotPersisted(
+            config.verbose,
+            reuseResumeId,
+            `agent exited with code ${code}`,
+          );
           reportRequestError(configDir, latencyMs);
           logAgentError(
             config.sessionsLogPath,
@@ -345,13 +414,19 @@ export async function handleChatCompletions(
           );
         } else {
           reportRequestSuccess(configDir, latencyMs);
+          onReuseSuccess(accumulated);
         }
         logAccountStats(config.verbose, getAccountStats());
         res.end();
       })
       .catch((err) => {
         reportRequestEnd(configDir);
-        if (!abortController.signal.aborted) {
+        if (!runAbort.signal.aborted) {
+          logSessionReuseMappingNotPersisted(
+            config.verbose,
+            reuseResumeId,
+            `agent stream threw: ${err instanceof Error ? err.message : String(err)}`,
+          );
           reportRequestError(configDir, Date.now() - streamStart);
         }
         console.error(
@@ -363,13 +438,10 @@ export async function handleChatCompletions(
     return;
   }
 
-  const configDir = getNextAccountConfigDir();
+  const configDir = pickedConfigDir;
   logAccountAssigned(configDir);
   reportRequestStart(configDir);
   const syncStart = Date.now();
-
-  const abortController = new AbortController();
-  req.once("close", () => abortController.abort());
 
   const out = await runAgentSync(
     config,
@@ -378,7 +450,7 @@ export async function handleChatCompletions(
     tempDir,
     promptForAgent,
     configDir,
-    abortController.signal,
+    runAbort.signal,
   );
   const syncLatency = Date.now() - syncStart;
   reportRequestEnd(configDir);
@@ -388,6 +460,11 @@ export async function handleChatCompletions(
   }
 
   if (out.code !== 0) {
+    logSessionReuseMappingNotPersisted(
+      config.verbose,
+      reuseResumeId,
+      `agent exited with code ${out.code}`,
+    );
     reportRequestError(configDir, syncLatency);
     logAccountStats(config.verbose, getAccountStats());
     const errMsg = logAgentError(
@@ -404,8 +481,9 @@ export async function handleChatCompletions(
     return;
   }
 
-  reportRequestSuccess(configDir, syncLatency);
   const content = out.stdout.trim();
+  reportRequestSuccess(configDir, syncLatency);
+  onReuseSuccess(content);
   logTrafficResponse(config.verbose, model ?? cursorModel, content, false);
 
   const promptTokens = Math.max(1, Math.round(prompt.length / 4));

@@ -71,6 +71,8 @@ function createTestConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig {
     configDirs: overrides.configDirs ?? [],
     multiPort: overrides.multiPort ?? false,
     winCmdlineMax: 30_000,
+    sessionReuse: false,
+    sessionReuseTrace: false,
     ...overrides,
   };
 }
